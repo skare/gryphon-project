@@ -1,10 +1,16 @@
 ====================================================
 Gryphon, a module for time integration within FEniCS
 ====================================================
-Currently supports FEniCS 2019.1.0 on Python 3.6.8
+
+**FEniCSx (DOLFINx)** — The ``source/`` tree targets **FEniCSx** (Python 3.10+, ``dolfinx``, ``mpi4py``). Install DOLFINx from `conda-forge <https://fenicsproject.org/download/>`_ (e.g. ``conda install -c conda-forge fenics-dolfinx``). Examples under ``examplecode/`` are written for DOLFINx; each script adds ``source/`` to ``sys.path``. A temporal order check for backward Euler is ``numerical_tests/BackwardEulerOrderTest.py``.
+
+The **legacy** FEniCS 2019 / ``dolfin`` code that shipped with earlier releases is no longer in ``master``; retrieve it from git history if you still need classic FEniCS.
 
 |
-Gryphon is intended to serve as a tool for solving systems of time dependent partial differential equations in FEniCS.
+Previously (legacy branch): FEniCS 2019.1.0 on Python 3.6.8.
+
+|
+Gryphon is intended to serve as a tool for solving systems of time dependent partial differential equations with the finite element method.
 It achieves this by solving the semidiscretized system of ordinary differential equations arising by applying a finite
 element method with a Runge-Kutta method. Gryphon currently supports singly diagonally implicit Runge-Kutta methods with
 an explicit first stage (ESDIRKs) of order 2, 3 and 4, developed by Anne Kværnø at the Norwegian University of Science
@@ -35,13 +41,19 @@ This folder contains the source code for the Gryphon module. In order to use Gry
 
 :code:`examplecode/`
 
-This folder contains the Python code for the examples found in the Gryphon user manual. This is a good place to start.
+Python demos for DOLFINx (heat equation, Gray–Scott, Cahn–Hilliard, Aliev–Panfilov, coupled problems). Run any script with ``python path/to/script.py`` (or ``mpirun -n 1`` if required by your install). Mixed-element initial data uses ``examplecode/mixed_interpolate.py`` (DOLFINx does not support ``Function.interpolate`` on the mixed space itself). Live in-run plots: set ``parameters["drawplot"] = True`` and install `PyVista <https://docs.pyvista.org/>`_ (``pip install pyvista``); headless runs should leave ``drawplot`` off or set ``PYVISTA_OFF_SCREEN`` as appropriate.
+
+:code:`numerical_tests/`
+
+Scripts that check convergence or method order (FEniCSx).
 
 |
 
 How to install
 ==============
-Gryphon requires that FEniCS is installed. Currently only Linux is supported (Ubuntu/Mint tested). Once you have downloaded the desired branch, make sure that the folder :code:`source` is present in your :code:`$PYTHONPATH` variable. When this is in place, you should be able to run the example scripts found in the :code:`examplecode` folder.
+**FEniCSx:** Install DOLFINx (see above). You can run an example directly, e.g. :code:`mpirun -n 1 python examplecode/ESDIRK/HeatEquation.py` (scripts prepend :code:`source/` to :code:`sys.path`). Alternatively add :code:`source` to :code:`PYTHONPATH` or install the project in editable mode with pip from the repository root.
+
+Older **legacy** instructions: Gryphon required classic FEniCS; Linux (Ubuntu/Mint) was tested. Use git history for that workflow.
 
 
 |

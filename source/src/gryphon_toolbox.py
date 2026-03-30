@@ -1,4 +1,4 @@
-# Copyright (C) 2012-2015 - Knut Erik Skare
+# Copyright (C) 2012-2026 - Knut Erik Skare
 #
 # This file is part of Gryphon.
 #
@@ -15,15 +15,66 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with Gryphon. If not, see <http://www.gnu.org/licenses/>.
 
+import inspect
 import sys as s
 import time as time
 from datetime import timedelta
 from os import getcwd, makedirs
+from os.path import isabs, join
 
-import dolfin as d
 import matplotlib.pyplot as plt
 import numpy as np
 import ufl as UFL
+import ufl.constantvalue
+from dolfinx import default_scalar_type, fem, io
+from dolfinx.fem.petsc import LinearProblem, NonlinearProblem
+from dolfinx.nls.petsc import NewtonSolver
+
+try:
+    from dolfinx.fem.petsc import NewtonSolverNonlinearProblem
+except ImportError:
+    NewtonSolverNonlinearProblem = None
+from mpi4py import MPI
+
+from .gryphon_parameters import GryphonParameters
+
+
+def _assign_dt(constant: fem.Constant, value: float) -> None:
+    """Update a scalar fem.Constant holding the time step."""
+    v = np.asarray(value, dtype=default_scalar_type)
+    val = constant.value
+    if isinstance(val, np.ndarray):
+        val[...] = v
+    else:
+        constant.value = v
+
+
+def _l2_vector_norm(u: fem.Function) -> float:
+    """Discrete l2 norm of global DOF vector (serial-friendly)."""
+    return float(np.linalg.norm(u.x.array))
+
+
+def _copy_function_values(target: fem.Function, source: fem.Function) -> None:
+    target.x.array[:] = source.x.array[:]
+    target.x.scatter_forward()
+
+
+def set_tdf_time(obj, val: float) -> None:
+    """Support legacy `.t` and dolfinx `fem.Constant` `.value` for time-dependent data."""
+    if hasattr(obj, "t"):
+        obj.t = val
+        return
+    if hasattr(obj, "value"):
+        v = np.asarray(val, dtype=default_scalar_type)
+        ov = obj.value
+        if isinstance(ov, np.ndarray):
+            ov[...] = v
+        else:
+            obj.value = v
+        return
+    raise TypeError(
+        "Time-dependent coefficient must expose `.t` or `.value` (use fem.Constant(mesh, t) in FEniCSx)."
+    )
 
 
 class gryphon_toolbox(object):
@@ -44,9 +95,12 @@ class gryphon_toolbox(object):
         self.tstart = T[0]  # Start of domain
         self.tend = T[len(T) - 1]  # End of domain
         self.dt = (self.tend - self.tstart) / 1000.0  # Initial time step
-        self.Q = d.TestFunction(self.u.function_space())  # Trial Function to right hand side
-        self.U = d.TrialFunction(self.u.function_space())  # Test Function to right hand side
-        self.DT = d.Constant(self.dt)  # Current step size, used in forms
+        V = self.u.function_space
+        self._mesh = V.mesh
+        self._comm = self._mesh.comm
+        self.Q = UFL.TestFunction(V)
+        self.U = UFL.TrialFunction(V)
+        self.DT = fem.Constant(self._mesh, default_scalar_type(self.dt))
         self.savepath = ''  # Path to store program data if requested
         self.dtmax = (T[len(T) - 1] - T[0]) / 10.0  # Max time step
         self.dtmin = 1e-14  # Min time step
@@ -57,35 +111,37 @@ class gryphon_toolbox(object):
         self.Feval = 0  # Number of function assemblies
         self.Jeval = 0  # Number of Jacobian assemblies
 
-        # Variables for storing previously accepted / rejected time steps
-        # with corresponding estimated local error. This is used in the 
-        # Gustafsson stepsize selector.
-        self.le_acc = 0  # Rejected local error
-        self.le_rej = 0  # Rejected time step
-        self.dt_acc = 0  # Accepted local error
-        self.dt_rej = 0  # Accepted time step
+        self.le_acc = 0
+        self.le_rej = 0
+        self.dt_acc = 0
+        self.dt_rej = 0
 
         self.pfactor = 0.8
         self.stepRejected = False
         self.consecutive_rejects = 0
         self.breakTimeLoop = False
 
+        self._vtk_files = None
+        self._drawplot_warned = False
+        self._pv_plotter = None
+        self._pv_grids = None
+        self._pv_comp_indices = None
+
+        if V.num_sub_spaces > 0:
+            self.plotcomponents = list(range(V.num_sub_spaces))
+        else:
+            self.plotcomponents = []
+
         self.verifyInput()
         self.setupSolver()
         self.setupParameters()
 
     def setupParameters(self):
-        # Create parameter object
-        self.parameters = d.Parameters("gryphon")
+        self.parameters = GryphonParameters("gryphon")
         self.parameters.add("verbose", False)
         self.parameters.add("drawplot", False)
-        if (self.u.split() == ()):
-            self.plotcomponents = []
-        else:
-            self.plotcomponents = range(len(self.u.split()))
 
-        # Parameter set "output" nested under "gryphon"
-        self.parameters.add(d.Parameters("output"))
+        self.parameters.add(GryphonParameters("output"))
         self.parameters["output"].add("plot", False)
         self.parameters["output"].add("path", "")
         self.parameters["output"].add("imgformat", "png")
@@ -93,64 +149,54 @@ class gryphon_toolbox(object):
         self.parameters["output"].add("reuseoutputfolder", False)
         self.parameters["output"].add("statistics", False)
 
-        try:
-            self.parameters.add(d.Parameters("timestepping"))
-            self.parameters["timestepping"].add("dt", self.dt)
-            if self.supportsAdaptivity:
-                self.parameters["timestepping"].add("adaptive", True)
-                self.parameters["timestepping"].add("pessimistic_factor", self.pfactor)
-                self.parameters["timestepping"].add("absolute_tolerance", 1e-7)
-                self.parameters["timestepping"].add("relative_tolerance", 1e-6)
-                self.parameters["timestepping"].add("convergence_criterion", "absolute")
-                self.parameters["timestepping"].add("dtmax", self.dtmax)
-                self.parameters["timestepping"].add("dtmin", self.dtmin)
-
-                # Set range for parameter-object
-                self.parameters["timestepping"].set_range("convergence_criterion", {"relative", "absolute"})
-                self.parameters["timestepping"].set_range("pessimistic_factor", 0.0, 1.0)
-
-                # Select default step size selector and populate choices.
-                self.parameters["timestepping"].add("stepsizeselector", "gustafsson")
-                self.parameters["timestepping"].set_range("stepsizeselector", {"gustafsson", "standard"})
-
-                # Dictionary which contains the step size selectors.
-                # Needed since the FEniCS parameters system can not store function handles
-                self.stepsizeselector = {"gustafsson": self.dtGustafsson, "standard": self.dtStandard}
-        except Exception as E:
-            raise (E)
+        self.parameters.add(GryphonParameters("timestepping"))
+        self.parameters["timestepping"].add("dt", self.dt)
+        if self.supportsAdaptivity:
+            self.parameters["timestepping"].add("adaptive", True)
+            self.parameters["timestepping"].add("pessimistic_factor", self.pfactor)
+            self.parameters["timestepping"].add("absolute_tolerance", 1e-7)
+            self.parameters["timestepping"].add("relative_tolerance", 1e-6)
+            self.parameters["timestepping"].add("convergence_criterion", "absolute")
+            self.parameters["timestepping"].add("dtmax", self.dtmax)
+            self.parameters["timestepping"].add("dtmin", self.dtmin)
+            self.parameters["timestepping"].set_range("convergence_criterion", {"relative", "absolute"})
+            self.parameters["timestepping"].set_range("pessimistic_factor", 0.0, 1.0)
+            self.parameters["timestepping"].add("stepsizeselector", "gustafsson")
+            self.parameters["timestepping"].set_range("stepsizeselector", {"gustafsson", "standard"})
+            self.stepsizeselector = {"gustafsson": self.dtGustafsson, "standard": self.dtStandard}
 
     def setupSolver(self):
-        if type(self.f) == type([]):
+        if isinstance(self.f, list):
             self.n = len(self.f)
-            if type(d.lhs(self.f[0]).integrals()[0].integrand()) == type(
-                    UFL.constantvalue.Zero()):  # Not particularly elegant. Should check for another solution.
+            if type(UFL.lhs(self.f[0]).integrals()[0].integrand()) == type(ufl.constantvalue.Zero()):
                 self.rank = 1
             else:
                 self.rank = 2
         else:
             self.n = 1
-            if type(d.lhs(self.f).integrals()[0].integrand()) == type(
-                    UFL.constantvalue.Zero()):  # Not particularly elegant. Should check for another solution.
+            if type(UFL.lhs(self.f).integrals()[0].integrand()) == type(ufl.constantvalue.Zero()):
                 self.rank = 1
             else:
                 self.rank = 2
 
-        # Set appropriate solver
         if self.rank == 2:
-            d.info("Using LU-solver to solve linear systems.")
+            if self._comm.rank == 0:
+                print("Using direct linear solver (PETSc LU) for linear systems.")
             self.linear = True
-            self.solver = d.LUSolver()
+            # Plain LU; add e.g. "pc_factor_mat_solver_type": "mumps" if available.
+            self._petsc_options = {"ksp_type": "preonly", "pc_type": "lu"}
         else:
-            d.info("Using Newton-solver to solve nonlinear systems.")
+            if self._comm.rank == 0:
+                print("Using Newton solver for nonlinear systems.")
             self.linear = False
-            self.solver = d.NewtonSolver()
+            self._petsc_options = None
 
     def updateParameters(self):
         self.dt = self.parameters["timestepping"]["dt"]
-        if (self.dt <= 0.0):
+        if self.dt <= 0.0:
             self.gryphonError("Unable to start time integration", "Start step size is 0.0",
                               "Set \"parameters['timestepping']['dt']\" to something greater than zero.")
-        self.DT.assign(self.dt)
+        _assign_dt(self.DT, self.dt)
 
         if self.supportsAdaptivity:
             self.dtmax = self.parameters["timestepping"]["dtmax"]
@@ -169,22 +215,18 @@ class gryphon_toolbox(object):
             print("Package 'matplotlib' not installed. Unable to save plot of selected step sizes.")
             return
 
-        # Create figure object with scaled axis
         fig = matplotlib.pyplot.figure()
         fig.add_axes([0.1, 0.1, 0.8, 0.7])
 
-        # Plot average step size
         matplotlib.pyplot.plot(np.cumsum(self.accepted_steps),
                                np.mean(self.accepted_steps) * np.ones(len(self.accepted_steps)),
                                '--r',
                                label="Avg. step size")
-        # Plot step sizes
         matplotlib.pyplot.plot(np.cumsum(self.accepted_steps),
                                self.accepted_steps,
                                '-o',
                                markersize=3.5,
                                label="Selected step sizes")
-        # Plot rejected steps
         matplotlib.pyplot.plot(self.rejected_steps[0],
                                self.rejected_steps[1],
                                's',
@@ -192,7 +234,6 @@ class gryphon_toolbox(object):
                                label="Rejected step sizes",
                                markerfacecolor='None')
 
-        # Set axis, labels and legend.
         matplotlib.pyplot.xlabel("Time t")
         matplotlib.pyplot.ylabel("Step size dt")
 
@@ -208,13 +249,10 @@ class gryphon_toolbox(object):
                                  ncol=2, mode="expand", borderaxespad=0.,
                                  title="Step size selector: %s" % self.parameters["timestepping"]["stepsizeselector"])
         matplotlib.pyplot.savefig("%s/steps.%s" % (self.savepath, self.parameters["output"]["imgformat"]))
-        print("Plot of accepted time steps successfully written to '%s'." % (self.savepath))
+        if self._comm.rank == 0:
+            print("Plot of accepted time steps successfully written to '%s'." % self.savepath)
 
     def gryphonOutput(self, terminateReason):
-        """
-        Build a text string to be printed to screen / saved as ASCII-table.
-        """
-
         O = "\n"
         O += "  ********************************************\n"
         if terminateReason == "Success":
@@ -266,7 +304,6 @@ class gryphon_toolbox(object):
         pa = round(100.0 * self.nAcc / (self.nAcc + self.nRej), 2)
         pr = round(100.0 * self.nRej / (self.nAcc + self.nRej), 2)
 
-        # Only write LaTeX-table if program terminated successfully.
         if terminateReason == "Success":
             f = open("%s/statistics.tex" % self.savepath, "w")
             f.write("\\begin{table}\n")
@@ -295,38 +332,32 @@ class gryphon_toolbox(object):
             f.write("\end{table} \n")
             f.close()
 
-        # Ascii-table is written regardless of terminate reason.
         f = open("%s/statistics.txt" % self.savepath, "w")
         f.write(self.gryphonOutput(terminateReason))
         f.close()
 
-        print("Job statistics file successfully written to '%s'." % (self.savepath))
+        if self._comm.rank == 0:
+            print("Job statistics file successfully written to '%s'." % self.savepath)
 
     def generateOutput(self, terminateReason):
         if terminateReason != "success":
-            print(self.gryphonOutput(terminateReason))
+            if self._comm.rank == 0:
+                print(self.gryphonOutput(terminateReason))
         elif self.parameters["verbose"]:
-            print(self.gryphonOutput(terminateReason))
+            if self._comm.rank == 0:
+                print(self.gryphonOutput(terminateReason))
         if self.parameters["output"]["statistics"]:
             self.saveStatistics(terminateReason)
             try:
                 if self.supportsAdaptivity and self.parameters["timestepping"]["adaptive"]:
                     self.savePlot()
-            except:
-                print("** ERROR: Unable to save plot of selected step sizes.\n"
-                      "          If you are running in an environment without graphics (i.e. on a computational server), be sure that matplotlib is using the 'Agg'-backend.\n"
-                      "          You can set this by writing matplotlib.use('Agg')")
+            except Exception:
+                if self._comm.rank == 0:
+                    print("** ERROR: Unable to save plot of selected step sizes.\n"
+                          "          If you are running in an environment without graphics (i.e. on a computational server), be sure that matplotlib is using the 'Agg'-backend.\n"
+                          "          You can set this by writing matplotlib.use('Agg')")
 
     def dtGustafsson(self, le, p, stepAccepted):
-        """
-        Input:
-          le            - Estimate for local error in current time step
-          p             - Order of the error estimate
-          stepAccepted  - True if step should be accepted. Otherwise False.
-    
-        This is the step size selector developed by Karl Gustafsson for
-        implicit Runge-Kutta methods.
-        """
         k1 = 1.0 / p
         k2 = 1.0 / p
 
@@ -354,30 +385,10 @@ class gryphon_toolbox(object):
         self.dt = self.pfactor * dt
 
     def dtStandard(self, le, p, stepAccepted):
-        """
-        Input:
-          le            - Estimate for local error in current time step
-          p             - Order of the error estimate
-          stepAccepted  - True if step should be accepted. Otherwise False.
-      
-        This is the standard step size selector derived from
-        asymptotic theory.
-        """
         self.dt_acc = self.dt
         self.dt = self.pfactor * np.power(self.tol / le, 1.0 / p) * self.dt
 
     def verifyStepsize(self):
-        """
-        Safety net for step size selectors.
-        It operates according to the following rules:
-    
-        Step size can not be:
-          - greater than C1*(previous time step)
-          - greater than self.dtmax
-          - less than C2*(previous time step).
-          - less than self.dtmin
-          - greater than remaining time domain
-        """
         if self.supportsAdaptivity:
             C1 = 1.5
             C2 = 0.1
@@ -401,88 +412,172 @@ class gryphon_toolbox(object):
             self.dt = self.tend - self.t
             self.breakTimeLoop = True
 
-        self.DT.assign(self.dt)
+        _assign_dt(self.DT, self.dt)
 
     def acceptStep(self, le, u):
-        """
-        Input:
-          le - Estimate for local error in current time step.
-          u  - Solution in current time step.
-      
-        This function returns True if the current time step should be
-        accepted. Otherwise it returns False.
-        """
         if self.parameters['timestepping']['convergence_criterion'] == "relative":
-            if le <= max(self.parameters['timestepping']['relative_tolerance'] * norm(u.vector(), 'l2'),
+            nu = _l2_vector_norm(u)
+            if le <= max(self.parameters['timestepping']['relative_tolerance'] * nu,
                          self.parameters['timestepping']['absolute_tolerance']):
-
-                # Update tolerance which to select the new stepsize from
-                self.tol = max(self.parameters['timestepping']['relative_tolerance'] * norm(u.vector(), 'l2'),
+                self.tol = max(self.parameters['timestepping']['relative_tolerance'] * nu,
                                self.parameters['timestepping']['absolute_tolerance'])
                 return True
+            return False
+        if self.parameters['timestepping']['convergence_criterion'] == "absolute":
+            return le <= self.parameters['timestepping']['absolute_tolerance']
+        return False
+
+    def _write_vtk(self, t_val: float):
+        if self._vtk_files is None:
+            return
+        if not self.plotcomponents:
+            self._vtk_files[0].write_function(self.u, float(t_val))
+        else:
+            for vtk, i in zip(self._vtk_files, self.plotcomponents):
+                vtk.write_function(self.u.sub(i).collapse(), float(t_val))
+
+    def _drawplot_init(self):
+        """Open PyVista window(s) for live solution plots (rank 0 only)."""
+        if self._comm.rank != 0:
+            return
+        try:
+            import pyvista as pv
+            from dolfinx import plot as dxplot
+        except ImportError:
+            if not self._drawplot_warned:
+                print(
+                    "drawplot requires PyVista and dolfinx.plot "
+                    "(e.g. pip install pyvista). Install or set drawplot=False."
+                )
+                self._drawplot_warned = True
+            self.parameters["drawplot"] = False
+            return
+
+        if pv.OFF_SCREEN:
+            if not self._drawplot_warned:
+                print("drawplot disabled: PYVISTA_OFF_SCREEN is set (no display).")
+                self._drawplot_warned = True
+            self.parameters["drawplot"] = False
+            return
+
+        self._pv_grids = []
+        self._pv_comp_indices = []
+
+        def _grid_from_function(uh):
+            Vh = uh.function_space
+            cells, cell_types, x = dxplot.vtk_mesh(Vh)
+            grid = pv.UnstructuredGrid(cells, cell_types, x)
+            grid.point_data["u"] = np.ascontiguousarray(np.asarray(uh.x.array))
+            return grid
+
+        def _show_live(pl):
+            try:
+                pl.show(interactive_update=True, auto_close=False)
+            except TypeError:
+                pl.show(interactive=True, auto_close=False)
+
+        if not self.plotcomponents:
+            grid = _grid_from_function(self.u)
+            self._pv_grids.append(grid)
+            self._pv_comp_indices.append(None)
+            pl = pv.Plotter()
+            pl.add_mesh(grid, scalars="u", show_edges=True, show_scalar_bar=True)
+            gdim = self._mesh.geometry.dim
+            if gdim == 2:
+                pl.view_xy()
+            _show_live(pl)
+            self._pv_plotter = pl
+            return
+
+        n = len(self.plotcomponents)
+        pl = pv.Plotter(shape=(1, n))
+        for j, i in enumerate(self.plotcomponents):
+            pl.subplot(0, j)
+            ui = self.u.sub(i).collapse()
+            grid = _grid_from_function(ui)
+            self._pv_grids.append(grid)
+            self._pv_comp_indices.append(i)
+            pl.add_mesh(grid, scalars="u", show_edges=True, show_scalar_bar=True)
+            if self._mesh.geometry.dim == 2:
+                pl.view_xy()
+        try:
+            pl.link_views()
+        except Exception:
+            pass
+        _show_live(pl)
+        self._pv_plotter = pl
+
+    def _drawplot_refresh(self):
+        """Push current ``self.u`` values into PyVista grids and redraw."""
+        if self._pv_plotter is None or self._comm.rank != 0:
+            return
+        try:
+            if not self.plotcomponents:
+                self._pv_grids[0].point_data["u"] = np.ascontiguousarray(np.asarray(self.u.x.array))
             else:
-                return False
-        elif self.parameters['timestepping']['convergence_criterion'] == "absolute":
-            if le <= self.parameters['timestepping']['absolute_tolerance']:
-                return True
-            else:
-                return False
+                for grid, i in zip(self._pv_grids, self._pv_comp_indices):
+                    ui = self.u.sub(i).collapse()
+                    grid.point_data["u"] = np.ascontiguousarray(np.asarray(ui.x.array))
+            self._pv_plotter.update()
+            if hasattr(self._pv_plotter, "render"):
+                self._pv_plotter.render()
+        except Exception as ex:
+            if not self._drawplot_warned:
+                print("drawplot update failed (%s); disabling drawplot." % ex)
+                self._drawplot_warned = True
+            self.parameters["drawplot"] = False
 
     def figureHandling(self, Init=False, Update=False):
-        """
-        Input:
-          Init    - Initialize plots/savefiles.
-          Update  - Updates the initialized plots/savefiles.
-        """
         if Init:
             if self.parameters['output']['plot']:
-                if self.plotcomponents == []:
-                    self.file = d.File('%s/plot/u_0.pvd' % self.savepath)
-                    self.file << (self.u, float(self.t))
+                makedirs(join(self.savepath, "plot"), exist_ok=True)
+                if not self.plotcomponents:
+                    self._vtk_files = [
+                        io.VTKFile(self._comm, join(self.savepath, "plot", "u_0.pvd"), "w")
+                    ]
                 else:
-                    self.file = [d.File('%s/plot/u%s_0.pvd' % (self.savepath, i)) for i in range(self.n)]
-                    for i in self.plotcomponents:
-                        self.file[i] << (self.u.split()[i], float(self.t))
+                    self._vtk_files = [
+                        io.VTKFile(self._comm, join(self.savepath, "plot", "u%s_0.pvd" % i), "w")
+                        for i in self.plotcomponents
+                    ]
+                self._write_vtk(self.t)
             if self.parameters['drawplot']:
-                self.plots = [plt.figure() for i in range(self.n)]
+                self._drawplot_init()
 
         if Update:
             if self.parameters['output']['plot']:
-                if self.plotcomponents == []:
-                    self.file << (self.u, float(self.t))
-                else:
-                    for i in self.plotcomponents:
-                        self.file[i] << (self.u.split()[i], float(self.t))
-            if self.parameters['drawplot']:
-                if self.plotcomponents == []:
-                    plt.figure(1)
-                    plt.cla()
-                    d.plot(self.u)
-                    plt.ion()
-                    plt.pause(0.001)
-                else:
-                    for figureCounter in range(0, self.n):
-                        plt.figure(figureCounter + 1) # Must start with figure 1, not figure 0
-                        plt.cla()
-                        d.plot(self.u.split()[figureCounter])
-                        plt.ion()
-                        plt.pause(0.001)
+                self._write_vtk(self.t)
+            if self.parameters['drawplot'] and self._pv_plotter is not None:
+                self._drawplot_refresh()
 
     def solve(self):
         if self.parameters["output"]["statistics"] or self.parameters["output"]["plot"]:
             self.verifyOutputPath()
-        self.cpustart = time.clock()
+        self.cpustart = time.perf_counter()
         self.wallclockstart = time.time()
 
-        # Used when estimating program run time
         self.timestepTimer = 0.0
         self.updateParameters()
         if self.supportsAdaptivity:
             self.currentStepsizeSelector = self.stepsizeselector[self.parameters['timestepping']['stepsizeselector']]
 
     def terminateTimeLoop(self, terminateReason):
-        self.cputime = time.clock() - self.cpustart
+        self.cputime = time.perf_counter() - self.cpustart
         self.walltime = time.time() - self.wallclockstart
+        if self._vtk_files is not None:
+            for f in self._vtk_files:
+                close = getattr(f, "close", None)
+                if callable(close):
+                    close()
+            self._vtk_files = None
+        if self._pv_plotter is not None and self._comm.rank == 0:
+            try:
+                self._pv_plotter.close()
+            except Exception:
+                pass
+            self._pv_plotter = None
+            self._pv_grids = None
+            self._pv_comp_indices = None
         self.generateOutput(terminateReason)
 
     def gryphonError(self, task, reason, remedy=False):
@@ -499,20 +594,17 @@ class gryphon_toolbox(object):
 
     def verifyOutputPath(self):
         path = self.parameters['output']['path']
-        cwd = getcwd()
 
         if path == "":
             path = s.argv[0].replace(".py", "") + "_gryphon_data"
 
         try:
-            if path[0] == "/":
-                # Absolute path
+            if isabs(path):
                 self.savepath = path
             else:
-                # Relative path
-                self.savepath = getcwd() + "/" + path
+                self.savepath = join(getcwd(), path)
 
-            makedirs(self.savepath)
+            makedirs(self.savepath, exist_ok=True)
         except OSError as E:
             if E.errno == 13:
                 self.gryphonError(
@@ -520,9 +612,7 @@ class gryphon_toolbox(object):
                     "User running script has insuficient access to specified path.",
                     remedy="Change output folder to a folder you know you own.")
             elif E.errno == 17:
-                # Folder already exists, ask user if it is OK to reuse
                 if self.parameters["output"]["reuseoutputfolder"]:
-                    # It is OK to reuse the savepath. Just pass.
                     pass
                 else:
                     userResponse = False
@@ -539,10 +629,8 @@ class gryphon_toolbox(object):
             else:
                 raise (E)
 
-        # Do a final test to check whether a file can be created in the
-        # desired folder.
         try:
-            finaltest = open(self.savepath + "/" + ".gryphonwritetest", "w")
+            finaltest = open(join(self.savepath, ".gryphonwritetest"), "w")
             finaltest.close()
         except IOError as E:
             if E.errno == 13:
@@ -554,7 +642,9 @@ class gryphon_toolbox(object):
                 raise (E)
 
     def printProgress(self, timeEstimate=False, rejectedStep=False):
-        n = 20  # Width of progress bar
+        if self._comm.rank != 0:
+            return
+        n = 20
         totalTime = self.tend - self.tstart
         elapsedTime = self.t - self.tstart
         progress = round(100.0 * elapsedTime / totalTime, 1)
@@ -578,11 +668,11 @@ class gryphon_toolbox(object):
             self.gryphonError("Error in first required argument: Time domain.",
                               "Specified time domain [%s,%s] is negative." % (self.T[0], self.T[1]))
 
-        if type(self.u) != d.Function:
+        if not isinstance(self.u, fem.Function):
             self.gryphonError("Error in second required argument: Initial condition.",
-                              "The initial condition must be given as a Function-object.")
+                              "The initial condition must be given as a dolfinx.fem.Function-object.")
 
-        if type(self.f) != list:
+        if not isinstance(self.f, list):
             self.f = [self.f]
         if any([type(self.f[i]) != UFL.form.Form for i in range(len(self.f))]):
             self.gryphonError("Error in third required argument: Right hand side.",
@@ -591,10 +681,10 @@ class gryphon_toolbox(object):
         if self.bcs != []:
             if type(self.bcs) != list:
                 self.bcs = [self.bcs]
-            if any([type(self.bcs[i]) != (d.DirichletBC) for i in range(len(self.bcs))]):
+            if any([not isinstance(self.bcs[i], fem.DirichletBC) for i in range(len(self.bcs))]):
                 self.gryphonError("Error in keyword argument: 'bcs'.",
-                                  "Boundary conditions must be given as either a single Dirichlet object" +
-                                  "\n            or a list of Dirichlet objects.")
+                                  "Boundary conditions must be given as either a single DirichletBC object"
+                                  "\n            or a list of DirichletBC objects.")
 
         if self.tdf != []:
             if type(self.tdf) != list:
@@ -602,42 +692,58 @@ class gryphon_toolbox(object):
 
         if self.tdfBC != []:
             if type(self.tdfBC) != list:
-                self.tdf = [self.tdfBC]
+                self.tdfBC = [self.tdfBC]
 
 
-class nonlinearStage(d.NonlinearProblem):
-    def __init__(self, a, l, bcs):
-        d.NonlinearProblem.__init__(self)
-        self.a = a
-        self.l = l
-        self.bcs = bcs
-        self.Jeval = 0
+class nonlinearStage:
+    def __init__(self, F, u, J, bcs, comm):
+        self.F = F
+        self.u = u
+        # dolfinx.nls.petsc.NewtonSolver expects NewtonSolverNonlinearProblem (compiled
+        # residual/Jacobian forms with .a, .L, .F, .J). fem.petsc.NonlinearProblem is the
+        # SNES high-level API and is not compatible with NewtonSolver.
+        if NewtonSolverNonlinearProblem is not None:
+            self.problem = NewtonSolverNonlinearProblem(F, u, bcs=bcs, J=J)
+        else:
+            nl_kw = {"bcs": bcs, "J": J}
+            if "petsc_options_prefix" in inspect.signature(NonlinearProblem.__init__).parameters:
+                nl_kw["petsc_options_prefix"] = f"gryph_nl_{id(self)}_"
+            self.problem = NonlinearProblem(F, u, **nl_kw)
+        self.solver = NewtonSolver(comm, self.problem)
         self.Feval = 0
+        self.Jeval = 0
 
-    def F(self, b, x):
-        self.Feval += 1
-        d.assemble(self.l, tensor=b)
-        for i in self.bcs:
-            i.apply(b, x)
-
-    def J(self, A, x):
-        self.Jeval += 1
-        d.assemble(self.a, tensor=A)
-        for i in self.bcs:
-            i.apply(A)
+    def solve(self):
+        ret = self.solver.solve(self.u)
+        if isinstance(ret, tuple):
+            n = int(ret[0])
+        else:
+            n = int(ret)
+        self.Feval += n + 1
+        self.Jeval += n
 
 
 class linearStage:
-    def __init__(self, a, l, bcs, solver):
+    def __init__(self, a, l, bcs, petsc_options):
         self.a = a
         self.l = l
         self.bcs = bcs
-        self.solver = solver
+        self._petsc_options = petsc_options
+        self._solve_count = 0
 
-    def solve(self, X):
-        A = d.assemble(self.a)
-        b = d.assemble(self.l)
-        for i in self.bcs:
-            i.apply(A)
-            i.apply(b)
-        self.solver.solve(A, X, b)
+    def solve(self, u_out):
+        opts = self._petsc_options
+        if opts is None:
+            opts = {"ksp_type": "preonly", "pc_type": "lu"}
+        self._solve_count += 1
+        # DOLFINx 0.10+ requires a unique petsc_options_prefix per LinearProblem.
+        kwargs = {
+            "bcs": self.bcs,
+            "u": u_out,
+            "petsc_options": opts,
+        }
+        if "petsc_options_prefix" in inspect.signature(LinearProblem.__init__).parameters:
+            kwargs["petsc_options_prefix"] = f"gryph_{id(self)}_{self._solve_count}_"
+        problem = LinearProblem(self.a, self.l, **kwargs)
+        problem.solve()
+        u_out.x.scatter_forward()

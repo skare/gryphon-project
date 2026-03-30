@@ -1,4 +1,4 @@
-# Copyright (C) 2012-2019 - Knut Erik Skare
+# Copyright (C) 2012-2026 - Knut Erik Skare
 #
 # Gryphon is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Lesser General Public License as published by
@@ -13,66 +13,98 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with Gryphon. If not, see <http://www.gnu.org/licenses/>.
 #
-# This example shows how the heat equation stated as
-# u_t = D*nabla^2(u) + f(u,t),
-# where D is a constant and f is some function, can
-# be solved using the Backward Euler method found in Gryphon.
-#
-# The example demonstrates how to handle explicit time dependencies on
-# both the boundary and inside the domain.
-#
-# The problem will be solved on the unit square in the time interval
-# T = [0,5].
+# Heat equation with backward Euler (FEniCSx / DOLFINx).
+# Left Dirichlet u = t/5 (legacy ``Expression("t/5")``).
 
-from gryphon import backwardEuler
-from dolfin import *
+from pathlib import Path
+import sys
 
-# Define spatial mesh, function space, trial/test functions
-mesh = UnitSquareMesh(99,99)
-V = FunctionSpace(mesh,"Lagrange",1)
-u = TrialFunction(V)
-v = TestFunction(V)
+import numpy as np
+import ufl
+from dolfinx import default_scalar_type, fem, mesh
+from mpi4py import MPI
 
-# Define diffusion coefficient and source inside the domain
-D = Constant(0.1)
-domainSource = Expression("10*sin(pi/2*t)*exp(-((x[0]-0.7)*(x[0]-0.7) + (x[1]-0.5)*(x[1]-0.5))/0.01)",t=0)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "source"))
+from src.backwardEuler import backwardEuler
 
-# Define right hand side of the problem (weak formulation)
-rhs = -D*inner(grad(u),grad(v))*dx + domainSource*v*dx
 
-# Define initial condition
-W = Function(V)
-W.interpolate(Constant(0.0))
+class _TimeToConstant:
+    """Gryphon sets ``.t`` to stage time; we write ``target.value = f(t)``."""
 
-# Define left and right boundary
-def boundaryLeft(x,on_boundary):
-  return x[0] < DOLFIN_EPS
+    def __init__(self, target: fem.Constant, fn):
+        object.__setattr__(self, "_target", target)
+        object.__setattr__(self, "_fn", fn)
+        object.__setattr__(self, "t", 0.0)
+        self._apply()
 
-def boundaryRight(x,on_boundary):
-  return 1.0 - x[0] < DOLFIN_EPS
+    def _apply(self):
+        y = self._fn(self.t)
+        v = np.asarray(y, dtype=self._target.value.dtype)
+        self._target.value = v
 
-# Left boundary has an explicit time dependency
-boundarySource = Expression("t/5",t=0)
-bcLeft  = DirichletBC(V,boundarySource,boundaryLeft)
-bcRight = DirichletBC(V,0.0,boundaryRight)
+    def __setattr__(self, name, val):
+        if name == "t":
+            object.__setattr__(self, "t", float(val))
+            self._apply()
+        else:
+            object.__setattr__(self, name, val)
 
-# Define the time domain
-T = [0,0.5]
 
-# Create the ImplicitEuler object
-obj = backwardEuler(T,W,rhs,bcs=[bcLeft,bcRight],tdfBC=[boundarySource],tdf=[domainSource])
+comm = MPI.COMM_WORLD
+domain = mesh.create_unit_square(comm, 99, 99)
+V = fem.functionspace(domain, ("Lagrange", 1))
 
-# Turn on some output and save run time
-# statistics to sub folder "HeatEquation"
+u = ufl.TrialFunction(V)
+v = ufl.TestFunction(V)
+
+t_c = fem.Constant(domain, default_scalar_type(0.0))
+D = fem.Constant(domain, default_scalar_type(0.1))
+xc = ufl.SpatialCoordinate(domain)
+domain_source = (
+    10
+    * ufl.sin(ufl.pi / 2 * t_c)
+    * ufl.exp(-((xc[0] - 0.7) * (xc[0] - 0.7) + (xc[1] - 0.5) * (xc[1] - 0.5)) / 0.01)
+)
+rhs_form = -D * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx + domain_source * v * ufl.dx
+
+W = fem.Function(V)
+W.interpolate(lambda x: np.zeros(x.shape[1]))
+
+fdim = domain.topology.dim - 1
+
+
+def boundary_left(x):
+    return np.isclose(x[0], 0.0)
+
+
+def boundary_right(x):
+    return np.isclose(x[0], 1.0)
+
+
+left_facets = mesh.locate_entities_boundary(domain, fdim, boundary_left)
+right_facets = mesh.locate_entities_boundary(domain, fdim, boundary_right)
+left_dofs = fem.locate_dofs_topological(V, fdim, left_facets)
+right_dofs = fem.locate_dofs_topological(V, fdim, right_facets)
+
+boundary_left_val = fem.Constant(domain, default_scalar_type(0.0))
+hook_left = _TimeToConstant(boundary_left_val, lambda t: t / 5.0)
+bc_left = fem.dirichletbc(boundary_left_val, left_dofs, V)
+bc_right = fem.dirichletbc(default_scalar_type(0.0), right_dofs, V)
+
+T = [0, 0.5]
+obj = backwardEuler(
+    T,
+    W,
+    rhs_form,
+    bcs=[bc_left, bc_right],
+    tdfBC=[hook_left],
+    tdf=[t_c],
+)
+
 obj.parameters["verbose"] = True
-obj.parameters["drawplot"] = True
+obj.parameters["drawplot"] = False
 obj.parameters["output"]["path"] = "HeatEquation"
 obj.parameters["output"]["statistics"] = False
 obj.parameters["timestepping"]["dt"] = 0.01
 
-# Suppress some FEniCS output
-set_log_level(WARNING)
-
-# Solve the problem
 obj.solve()
-

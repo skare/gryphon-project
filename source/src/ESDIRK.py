@@ -1,4 +1,4 @@
-# Copyright (C) 2012-2019 - Knut Erik Skare
+# Copyright (C) 2012-2026 - Knut Erik Skare
 #
 # This file is part of Gryphon.
 #
@@ -20,50 +20,58 @@ from datetime import timedelta
 from functools import reduce
 
 import numpy as np
+import ufl
+from ufl import action, derivative, dx, lhs, replace, rhs
+
 from .ESDIRK_tables import getTable
-from dolfin import dx, action, lhs, rhs, norm, derivative, Expression
-from .gryphon_toolbox import gryphon_toolbox, linearStage, nonlinearStage
-from ufl import form, replace
+from .gryphon_toolbox import (
+    _assign_dt,
+    _copy_function_values,
+    gryphon_toolbox,
+    linearStage,
+    nonlinearStage,
+    set_tdf_time,
+)
+
+
+def _tdf_butcher_column(tdf_j, s: int):
+    """One Butcher-tableau column per stage (legacy CompiledExpression not supported)."""
+    col = []
+    for _ in range(s):
+        if tdf_j.__class__.__name__ == "CompiledExpression":
+            raise RuntimeError(
+                "Gryphon (FEniCSx): CompiledExpression is not supported. "
+                "Use dolfinx.fem.Constant(mesh, t) for time in your forms."
+            )
+        col.append(tdf_j)
+    return col
 
 
 class ESDIRK(gryphon_toolbox):
     def __init__(self, T, u, f, g=[], bcs=[], tdf=[], tdfBC=[]):
-        # The ESDIRK methods provides an estimate for the local error
-        # and thus supports adaptive step size selection.
         self.supportsAdaptivity = True
 
-        # Call toolbox constructor
         gryphon_toolbox.__init__(self, T, u, f, bcs, tdf, tdfBC)
 
         self.parameters.add("method", "ESDIRK43a")
         self.parameters.set_range("method", {"ESDIRK43a", "ESDIRK43b", "ESDIRK32a", "ESDIRK32b"})
         self.parameters['timestepping'].add("inconsistent_initialdata", False)
 
-        # Do input verification on any algebraic components.
         self.g = g
         if type(self.g) != list:
             self.g = [self.g]
-            if any([type(self.g[i]) != form.Form for i in range(len(self.g))]):
-                self.gryphonError("Error in keyword argument: 'g'.",
-                                  "The right hand side must be given as either a single Form-object or a list of Form-objects.")
+        if any([type(self.g[i]) != ufl.form.Form for i in range(len(self.g))]):
+            self.gryphonError("Error in keyword argument: 'g'.",
+                              "The right hand side must be given as either a single Form-object or a list of Form-objects.")
 
-        self.m = len(self.g)  # Number of algebraic components
-        self.n = self.n + self.m  # Total number of PDEs in system
+        self.m = len(self.g)
+        self.n = self.n + self.m
 
     def getLinearVariationalForms(self, B, X):
-        # Get the number of stage values
         s = B.shape[0]
-        # Generate copies of time dependent functions
-        self.tdfButcher = [[] for i in range(len(self.tdf))]
-        for j in range(0, len(self.tdf)):
-            for i in range(0, s):
-                if self.tdf[j].__class__.__name__ == "CompiledExpression":
-                    self.tdfButcher[j].append(Expression(self.tdf[j].cppcode, t=self.tstart))
-                else:
-                    self.tdfButcher[j].append(self.tdf[j])
+        self.tdfButcher = [_tdf_butcher_column(self.tdf[j], s) for j in range(len(self.tdf))]
 
         if self.n == 1:
-            # Add differential equation
             L = [self.U * self.Q * dx - self.u * self.Q * dx for j in range(s - 1)]
             for j in range(0, s - 1):
                 R = {}
@@ -78,7 +86,6 @@ class ESDIRK(gryphon_toolbox):
                         R[self.tdf[k]] = self.tdfButcher[k][j]
                     L[i] -= self.DT * B[i + 1, j] * action(replace(self.f[0], R), X[j])
         else:
-            # Add differential equations
             L = [reduce((lambda x, y: x + y),
                         [self.U[alpha] * self.Q[alpha] * dx - self.u[alpha] * self.Q[alpha] * dx for alpha in
                          range(self.n - self.m)]) for i in range(s - 1)]
@@ -94,7 +101,6 @@ class ESDIRK(gryphon_toolbox):
                             R[self.tdf[k]] = self.tdfButcher[k][j]
                         L[i] -= self.DT * B[i + 1, j] * action(replace(self.f[alpha], R), X[j])
 
-            # Add algebraic equations
             for beta in range(self.m):
                 for i in range(s - 1):
                     R = {}
@@ -107,17 +113,9 @@ class ESDIRK(gryphon_toolbox):
     def getNonlinearVariationalForms(self, B, X):
         s = B.shape[0]
 
-        # Generate copies of time dependent functions
-        self.tdfButcher = [[] for i in range(len(self.tdf))]
-        for j in range(0, len(self.tdf)):
-            for i in range(0, s):
-                if self.tdf[j].__class__.__name__ == "CompiledExpression":
-                    self.tdfButcher[j].append(Expression(self.tdf[j].cppcode, t=self.tstart))
-                else:
-                    self.tdfButcher[j].append(self.tdf[j])
+        self.tdfButcher = [_tdf_butcher_column(self.tdf[j], s) for j in range(len(self.tdf))]
 
         if self.n == 1:
-            # Add differential equations
             L = [X[j + 1] * self.Q * dx - self.u * self.Q * dx for j in range(s - 1)]
             for i in range(s - 1):
                 for j in range(s):
@@ -126,7 +124,6 @@ class ESDIRK(gryphon_toolbox):
                         replaceDict[self.tdf[k]] = self.tdfButcher[k][j]
                     L[i] -= self.DT * B[i + 1, j] * replace(self.f[0], replaceDict)
         else:
-            # Add differential equations
             L = [reduce((lambda x, y: x + y),
                         [X[j + 1][alpha] * self.Q[alpha] * dx - self.u[alpha] * self.Q[alpha] * dx for alpha in
                          range(self.n - self.m)]) for j in range(s - 1)]
@@ -138,13 +135,12 @@ class ESDIRK(gryphon_toolbox):
                             replaceDict[self.tdf[k]] = self.tdfButcher[k][j]
                         L[i] -= self.DT * B[i + 1, j] * replace(self.f[alpha], replaceDict)
 
-            # Add algebraic equations
             for beta in range(self.m):
                 for i in range(s - 1):
                     replaceDict = {self.u: X[i + 1]}
                     for k in range(len(self.tdf)):
                         replaceDict[self.tdf[k]] = self.tdfButcher[k][i + 1]
-                    L[i] += replace(self.g[beta], {self.u: X[i + 1]})
+                    L[i] += replace(self.g[beta], replaceDict)
         return L
 
     def solve(self):
@@ -153,62 +149,56 @@ class ESDIRK(gryphon_toolbox):
         B = getTable(self.parameters['method'])
         s = B['tableau'].shape[0]
 
-        # Array for storing the stage values
-        X = [self.u.copy(deepcopy=True) for i in range(s)]
+        X = [self.u.copy() for i in range(s)]
 
-        # Get the variational linear/nonlinear variational forms
-        # and embed them in respective solver class
         if self.linear:
             l = self.getLinearVariationalForms(B['tableau'], X)
-            p = [linearStage(lhs(l[j]), rhs(l[j]), self.bcs, self.solver) for j in range(s - 1)]
+            p = [linearStage(lhs(l[j]), rhs(l[j]), self.bcs, self._petsc_options) for j in range(s - 1)]
         else:
             l = self.getNonlinearVariationalForms(B['tableau'], X)
             a = [derivative(l[i], X[i + 1], self.U) for i in range(s - 1)]
-            p = [nonlinearStage(a[i], l[i], self.bcs) for i in range(s - 1)]
+            p = [nonlinearStage(l[i], X[i + 1], a[i], self.bcs, self._comm) for i in range(s - 1)]
 
-        # Initialize save/plot of function(s)
         self.figureHandling(Init=True)
 
-        # Time stepping loop
+        initdt = self.dt
+        stepAccepted = True
+        le = 0.0
+
         while True:
             timestepStart = time.time()
-            # Explicit first stage
-            X[0].vector()[:] = self.u.vector()[:]
+            _copy_function_values(X[0], self.u)
 
             if self.parameters['timestepping']['adaptive']:
                 S = s - 1
-            elif not self.parameters['timestepping']['adaptive']:
+            else:
                 S = B['advSt']
 
             if self.parameters['timestepping']['inconsistent_initialdata'] and (self.nAcc + self.nRej) == 0:
                 initdt = self.dt
                 self.dt = self.dtmin
-                self.DT.assign(self.dtmin)
+                _assign_dt(self.DT, self.dtmin)
             elif self.parameters['timestepping']['inconsistent_initialdata'] and (self.nAcc + self.nRej) == 1:
                 self.dt = initdt
-                self.DT.assign(initdt)
+                _assign_dt(self.DT, initdt)
 
-            # Update time dependent functions
             for i in range(len(self.tdfButcher)):
                 for j in range(0, s):
-                    self.tdfButcher[i][j].t = self.t + sum(B['tableau'][j, :]) * self.dt
+                    set_tdf_time(self.tdfButcher[i][j], self.t + sum(B['tableau'][j, :]) * self.dt)
 
-            # Update time dependent functions on boundary
             for j in range(0, S):
                 for F in self.tdfBC:
-                    F.t = self.t + sum(B['tableau'][j + 1, :]) * self.dt
+                    set_tdf_time(F, self.t + sum(B['tableau'][j + 1, :]) * self.dt)
 
-                # Solve for implicit stages
                 if self.linear:
-                    p[j].solve(X[j + 1].vector())
+                    p[j].solve(X[j + 1])
                 else:
-                    self.solver.solve(p[j], X[j + 1].vector())
+                    p[j].solve()
 
-            # Adaptive step size integration
             if self.parameters['timestepping']['adaptive']:
-                le = norm(X[s - 1].vector() - X[s - 2].vector(), 'l2')
+                le = float(np.linalg.norm(X[s - 1].x.array - X[s - 2].x.array))
                 if self.acceptStep(le, X[B['advSt']]):
-                    self.u.vector()[:] = X[B['advSt']].vector()[:]
+                    _copy_function_values(self.u, X[B['advSt']])
                     if not self.breakTimeLoop:
                         self.accepted_steps.append(self.dt)
                     self.t += self.dt
@@ -227,18 +217,15 @@ class ESDIRK(gryphon_toolbox):
                     if self.parameters['verbose']:
                         self.printProgress(rejectedStep=True)
 
-            # Constant step size integration
             elif not self.parameters['timestepping']['adaptive']:
-                self.u.vector()[:] = X[B['advSt']].vector()[:]
+                _copy_function_values(self.u, X[B['advSt']])
                 self.t += self.dt
                 self.nAcc += 1
                 if self.parameters['verbose']:
                     self.printProgress(self.estimateRuntime)
 
-            # Update / save plots
             self.figureHandling(Update=True)
 
-            # Select new step size
             if self.parameters['timestepping']['adaptive']:
                 try:
                     self.currentStepsizeSelector(le, B['order'], stepAccepted)
@@ -246,7 +233,6 @@ class ESDIRK(gryphon_toolbox):
                     terminateReason = "StationarySolution"
                     break
 
-            # Break if this is final time step
             if self.breakTimeLoop:
                 terminateReason = "Success"
                 break
@@ -254,7 +240,6 @@ class ESDIRK(gryphon_toolbox):
             self.timestepTimer = time.time() - timestepStart
             self.verifyStepsize()
 
-        # Generate output, sum up function evaluations and terminate program
         if not self.linear:
             for i in range(len(p)):
                 self.Feval += p[i].Feval

@@ -1,4 +1,4 @@
-# Copyright (C) 2012-2019 - Knut Erik Skare
+# Copyright (C) 2012-2026 - Knut Erik Skare
 #
 # This file shows an example of the usage of Gryphon.
 #
@@ -15,62 +15,73 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with Gryphon. If not, see <http://www.gnu.org/licenses/>.
 
-import dolfin
-import gryphon
+"""Heat equation on the unit square (FEniCSx / DOLFINx)."""
 
-# Define spatial mesh, function space, trial/test functions
-mesh = dolfin.UnitSquareMesh(29, 29)
-V = dolfin.FunctionSpace(mesh, "Lagrange", 1)
-u = dolfin.TrialFunction(V)
-v = dolfin.TestFunction(V)
+from pathlib import Path
+import sys
 
-# Define diffusion coefficient and source inside domain
-D = dolfin.Constant(0.1)
-domainSource = dolfin.Expression("10*sin(pi/2*t)*exp(-((x[0]-0.7)*(x[0]-0.7) + (x[1]-0.5)*(x[1]-0.5))/0.01)",
-                                 t=0, degree=1)
+import numpy as np
+import ufl
+from dolfinx import default_scalar_type, fem, mesh
+from mpi4py import MPI
 
-# Define right hand side of the problem
-rhs = -D * dolfin.inner(dolfin.grad(u), dolfin.grad(v)) * dolfin.dx + domainSource * v * dolfin.dx
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "source"))
+from src.ESDIRK import ESDIRK
 
-# Definie initial condition
-W = dolfin.Function(V)
-W.interpolate(dolfin.Constant(0.0))
+comm = MPI.COMM_WORLD
+domain = mesh.create_unit_square(comm, 29, 29)
+V = fem.functionspace(domain, ("Lagrange", 1))
+
+u_trial = ufl.TrialFunction(V)
+v = ufl.TestFunction(V)
+
+t_c = fem.Constant(domain, default_scalar_type(0.0))
+D = fem.Constant(domain, default_scalar_type(0.1))
+xc = ufl.SpatialCoordinate(domain)
+domain_source = (
+    10
+    * ufl.sin(ufl.pi / 2 * t_c)
+    * ufl.exp(-((xc[0] - 0.7) * (xc[0] - 0.7) + (xc[1] - 0.5) * (xc[1] - 0.5)) / 0.01)
+)
+rhs_form = -D * ufl.inner(ufl.grad(u_trial), ufl.grad(v)) * ufl.dx + domain_source * v * ufl.dx
+
+W = fem.Function(V)
+W.interpolate(lambda x: np.zeros(x.shape[1]))
+
+fdim = domain.topology.dim - 1
 
 
-# Define left and right boundary
-def boundaryLeft(x, on_boundary):
-    return x[0] < dolfin.DOLFIN_EPS
+def boundary_left(x):
+    return np.isclose(x[0], 0.0)
 
 
-def boundaryRight(x, on_boundary):
-    return 1.0 - x[0] < dolfin.DOLFIN_EPS
+def boundary_right(x):
+    return np.isclose(x[0], 1.0)
 
 
-boundarySource = dolfin.Expression("t", t=0, degree=1)
-bcLeft = dolfin.DirichletBC(V, boundarySource, boundaryLeft)
-bcRight = dolfin.DirichletBC(V, 0.0, boundaryRight)
+left_facets = mesh.locate_entities_boundary(domain, fdim, boundary_left)
+right_facets = mesh.locate_entities_boundary(domain, fdim, boundary_right)
+left_dofs = fem.locate_dofs_topological(V, fdim, left_facets)
+right_dofs = fem.locate_dofs_topological(V, fdim, right_facets)
 
-# Define the time domain.
+boundary_t = fem.Constant(domain, default_scalar_type(0.0))
+bc_left = fem.dirichletbc(boundary_t, left_dofs, V)
+bc_right = fem.dirichletbc(default_scalar_type(0.0), right_dofs, V)
+
 T = [0, 1]
+obj = ESDIRK(
+    T,
+    W,
+    rhs_form,
+    bcs=[bc_left, bc_right],
+    tdf=[t_c, boundary_t],
+    tdfBC=[boundary_t],
+)
 
-# Create the ESDIRK object.
-obj = gryphon.ESDIRK(T, W, rhs, bcs=[bcLeft, bcRight], tdfBC=[boundarySource], tdf=[domainSource])
-
-# Turn on extra terminal output
 obj.parameters["verbose"] = True
-
-# Turn on runtime plot of current time step
 obj.parameters["drawplot"] = True
-
-# Save runtime statistics.
 obj.parameters["output"]["statistics"] = False
-
-# Save plot of each time step in VTK format.
 obj.parameters["output"]["plot"] = False
-
-# Set that the plot of selected step sizes should be saved in jpg.
-# Available choices are jpg, png and eps.
 obj.parameters["output"]["imgformat"] = "jpg"
 
-# Call the solver which will do the actual calculation.
 obj.solve()

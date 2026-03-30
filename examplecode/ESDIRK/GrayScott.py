@@ -1,4 +1,4 @@
-# Copyright (C) 2012-2019 - Knut Erik Skare
+# Copyright (C) 2012-2026 - Knut Erik Skare
 #
 # This file shows an example of the usage of Gryphon.
 #
@@ -15,62 +15,76 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with Gryphon. If not, see <http://www.gnu.org/licenses/>.
 
-from gryphon import ESDIRK
-from dolfin import *
-from numpy import power, pi, sin
+"""Gray–Scott reaction–diffusion (FEniCSx / DOLFINx)."""
+
+from pathlib import Path
+import sys
+
+import numpy as np
+import ufl
+from basix.ufl import element, mixed_element
+from dolfinx import default_scalar_type, fem, mesh
+from mpi4py import MPI
+
+_repo = Path(__file__).resolve().parents[2]
+_ex = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_repo / "source"))
+sys.path.insert(0, str(_ex))
+from mixed_interpolate import set_mixed_from_scalar_interpolants
+from src.ESDIRK import ESDIRK
+
+comm = MPI.COMM_WORLD
+domain = mesh.create_rectangle(
+    comm, [np.array([0.0, 0.0]), np.array([2.0, 2.0])], [49, 49], mesh.CellType.triangle
+)
+
+P1 = element("Lagrange", domain.topology.cell_type.name.lower(), 1)
+V = fem.functionspace(domain, mixed_element([P1, P1]))
+
+q = ufl.TestFunction(V)
+q1, q2 = ufl.split(q)
 
 
-class InitialConditions(UserExpression):
-    def eval(self, values, x):
-        if between(x[0], (0.75, 1.25)) and between(x[1], (0.75, 1.25)):
-            values[1] = 0.25 * power(sin(4 * pi * x[0]), 2) * power(sin(4 * pi * x[1]), 2)
-            values[0] = 1 - 2 * values[1]
+def gray_scott_ic_u(x):
+    vals = np.zeros(x.shape[1])
+    for i in range(x.shape[1]):
+        px, py = x[0, i], x[1, i]
+        if 0.75 <= px <= 1.25 and 0.75 <= py <= 1.25:
+            v = 0.25 * (np.sin(4 * np.pi * px) ** 2) * (np.sin(4 * np.pi * py) ** 2)
+            vals[i] = 1.0 - 2.0 * v
         else:
-            values[1] = 0
-            values[0] = 1
-
-    def value_shape(self):
-        return (2,)
+            vals[i] = 1.0
+    return vals
 
 
-# Define mesh, function space and test functions
-mesh = RectangleMesh(Point(0, 0), Point(2, 2), 49, 49, "right/left")
-P1 = FiniteElement("Lagrange", mesh.ufl_cell(), 1)
-ME = FunctionSpace(mesh, P1 * P1)
-q1, q2 = TestFunctions(ME)
+def gray_scott_ic_v(x):
+    vals = np.zeros(x.shape[1])
+    for i in range(x.shape[1]):
+        px, py = x[0, i], x[1, i]
+        if 0.75 <= px <= 1.25 and 0.75 <= py <= 1.25:
+            vals[i] = 0.25 * (np.sin(4 * np.pi * px) ** 2) * (np.sin(4 * np.pi * py) ** 2)
+    return vals
 
-# Define and interpolate initial condition
-W = Function(ME)
-W.interpolate(InitialConditions())
-u, v = split(W)
 
-# Define parameters in Gray-Scott model
-Du = Constant(8.0e-5)
-Dv = Constant(4.0e-5)
-F = Constant(0.024)
-k = Constant(0.06)
+W = fem.Function(V)
+set_mixed_from_scalar_interpolants(V, W, (gray_scott_ic_u, gray_scott_ic_v))
+u, v_ = ufl.split(W)
 
-# Define the right hand side for each of the PDEs
-F1 = (-Du * inner(grad(u), grad(q1)) - u * (v ** 2) * q1 + F * (1 - u) * q1) * dx
-F2 = (-Dv * inner(grad(v), grad(q2)) + u * (v ** 2) * q2 - (F + k) * v * q2) * dx
+Du = fem.Constant(domain, default_scalar_type(8.0e-5))
+Dv = fem.Constant(domain, default_scalar_type(4.0e-5))
+F_const = fem.Constant(domain, default_scalar_type(0.024))
+k = fem.Constant(domain, default_scalar_type(0.06))
 
-# Define the time domain
+F1 = (-Du * ufl.inner(ufl.grad(u), ufl.grad(q1)) - u * (v_**2) * q1 + F_const * (1 - u) * q1) * ufl.dx
+F2 = (-Dv * ufl.inner(ufl.grad(v_), ufl.grad(q2)) + u * (v_**2) * q2 - (F_const + k) * v_ * q2) * ufl.dx
+
 T = [0, 2500]
-
-# Create the solver object and adjust tolerance
 obj = ESDIRK(T, W, [F1, F2])
 obj.parameters["timestepping"]["absolute_tolerance"] = 1e-3
-
-# Turn on some output and save run time
-# statistics to sub folder "GrayScott"
 obj.parameters["verbose"] = True
-obj.parameters["drawplot"] = True  # Drawplot seems to be pretty broken, do not set to True
+obj.parameters["drawplot"] = True
 obj.parameters["output"]["path"] = "GrayScott"
 obj.parameters["output"]["statistics"] = True
 obj.parameters["output"]["plot"] = False
 
-# Supress some FEniCS output
-set_log_level(LogLevel.WARNING)
-
-# Solve the problem
 obj.solve()

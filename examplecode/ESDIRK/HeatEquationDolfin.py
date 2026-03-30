@@ -1,4 +1,4 @@
-# Copyright (C) 2012-2019 - Knut Erik Skare
+# Copyright (C) 2012-2026 - Knut Erik Skare
 #
 # This file shows an example of the usage of Gryphon.
 #
@@ -15,56 +15,103 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with Gryphon. If not, see <http://www.gnu.org/licenses/>.
 
-from dolfin import *
-from gryphon import ESDIRK
+"""
+Time-dependent Dirichlet data on tagged boundary facets (unit square).
 
-# Define spatial mesh, function space, trial/test functions
-# TODO: Insert ref to mesh source.
-mesh = Mesh("meshes/dolfin_fine.xml.gz")
-sub_domains = MeshFunction("size_t", mesh, "meshes/dolfin_fine_subdomains.xml.gz")
+Legacy version used ``dolfin_fine.xml.gz``. Here facet tags match that intent:
 
-V = FunctionSpace(mesh, "CG", 1)
-u = TrialFunction(V)
-v = TestFunction(V)
+- tag 0: y = 0 and y = 1 — :math:`u = \\sin(\\pi t)`
+- tag 1: x = 1 — :math:`u = -t`
+- tag 2: x = 0 — :math:`u = t`
 
-# Define diffusion coefficient and source inside domain
-D = Expression('sin(t*pi)', t=0, degree=1)
-bc0 = DirichletBC(V, D, sub_domains, 0)
+Gryphon updates ``.t`` on ``tdfBC`` entries with the stage time. We use small
+hooks that copy that into the ``fem.Constant`` values passed to ``dirichletbc``.
+"""
 
-# Define right hand side of the problem
-rhs = -Constant(0.1) * inner(grad(u), grad(v)) * dx
+from pathlib import Path
+import sys
 
-# Definie initial condition
-W = Function(V)
-W.interpolate(Constant(0.0))
+import numpy as np
+import ufl
+from dolfinx import default_scalar_type, fem, mesh
+from mpi4py import MPI
 
-# Inflow boundary condition for velocity
-# x0 = 1
-inflow = Expression('-t', t=0, degree=1)
-bc1 = DirichletBC(V, inflow, sub_domains, 1)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "source"))
+from src.ESDIRK import ESDIRK
 
-# Boundary condition for pressure at outflow
-# x0 = 0
-zero = Expression('t', t=0, degree=1)
-bc2 = DirichletBC(V, zero, sub_domains, 2)
 
-# Define the time domain.
+class _TimeToConstant:
+    """Maps stage time ``t`` (set by Gryphon) into ``target.value = f(t)``."""
+
+    def __init__(self, target: fem.Constant, fn):
+        object.__setattr__(self, "_target", target)
+        object.__setattr__(self, "_fn", fn)
+        object.__setattr__(self, "t", 0.0)
+        self._apply()
+
+    def _apply(self):
+        y = self._fn(self.t)
+        v = np.asarray(y, dtype=self._target.value.dtype)
+        self._target.value = v
+
+    def __setattr__(self, name, val):
+        if name == "t":
+            object.__setattr__(self, "t", float(val))
+            self._apply()
+        else:
+            object.__setattr__(self, name, val)
+
+
+comm = MPI.COMM_WORLD
+domain = mesh.create_unit_square(comm, 32, 32)
+V = fem.functionspace(domain, ("Lagrange", 1))
+
+u = ufl.TrialFunction(V)
+v = ufl.TestFunction(V)
+
+rhs_form = -default_scalar_type(0.1) * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+
+W = fem.Function(V)
+W.interpolate(lambda x: np.zeros(x.shape[1]))
+
+d0 = fem.Constant(domain, default_scalar_type(0.0))
+d1 = fem.Constant(domain, default_scalar_type(0.0))
+d2 = fem.Constant(domain, default_scalar_type(0.0))
+
+fdim = domain.topology.dim - 1
+boundary_facets = mesh.locate_entities_boundary(
+    domain, fdim, lambda x: np.full(x.shape[1], True, dtype=bool)
+)
+midpoints = mesh.compute_midpoints(domain, fdim, boundary_facets)
+tags = np.full(len(boundary_facets), -1, dtype=np.int32)
+tol = 50 * np.finfo(np.float64).eps
+for i, xi in enumerate(midpoints):
+    if np.isclose(xi[0], 0.0, atol=tol):
+        tags[i] = 2
+    elif np.isclose(xi[0], 1.0, atol=tol):
+        tags[i] = 1
+    elif np.isclose(xi[1], 0.0, atol=tol) or np.isclose(xi[1], 1.0, atol=tol):
+        tags[i] = 0
+facet_tags = mesh.meshtags(domain, fdim, boundary_facets, tags)
+
+bcs = []
+for tag, g in ((0, d0), (1, d1), (2, d2)):
+    tfacets = facet_tags.find(tag)
+    if tfacets.size == 0:
+        continue
+    dofs = fem.locate_dofs_topological(V, fdim, tfacets)
+    bcs.append(fem.dirichletbc(g, dofs, V))
+
+hook0 = _TimeToConstant(d0, lambda t: np.sin(np.pi * t))
+hook1 = _TimeToConstant(d1, lambda t: -t)
+hook2 = _TimeToConstant(d2, lambda t: t)
+
 T = [0.0, 5.0]
+obj = ESDIRK(T, W, rhs_form, bcs=bcs, tdfBC=[hook0, hook1, hook2])
 
-# Create the ESDIRK object.
-obj = ESDIRK(T, W, rhs, bcs=[bc0, bc1, bc2], tdfBC=[D, inflow, zero])
-
-# Turn on extra terminal output
 obj.parameters["verbose"] = True
-
-# Turn on runtime plot of current time step
 obj.parameters["drawplot"] = True
-
-# Save runtime statistics.
 obj.parameters["output"]["statistics"] = False
-
-# Set tolerance for the adaptive timestepping
 obj.parameters["timestepping"]["absolute_tolerance"] = 1e-4
 
-# Call the solver which will do the actual calculation.
 obj.solve()
